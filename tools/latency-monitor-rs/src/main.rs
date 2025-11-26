@@ -3,17 +3,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use clap::Parser;
 use celestia_grpc::GrpcClient;
-use celestia_types::nmt::Namespace;
-use celestia_types::{Blob, AppVersion};
 use celestia_grpc::TxConfig;
+use celestia_types::nmt::Namespace;
+use celestia_types::{AppVersion, Blob};
+use clap::Parser;
 use rand::Rng;
 use tokio::signal;
 use tokio::time;
 
 #[derive(Parser, Debug)]
-#[command(name = "latency-monitor")]
+#[command(name = "latency-monitor-rs")]
 #[command(about = "Monitor and measure transaction latency in Celestia networks")]
 struct Args {
     #[arg(short = 'e', long, default_value = "localhost:9090")]
@@ -84,14 +84,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         None
     });
-    
+
     let Some(private_key) = private_key else {
         return Err("Private key is required (use --private-key or CELESTIA_PRIVATE_KEY)".into());
     };
 
     // Validate hex key
     if hex::decode(private_key).is_err() {
-         return Err("Private key must be a valid hex string".into());
+        return Err("Private key must be a valid hex string".into());
     }
 
     println!("Monitoring latency with min blob size: {} bytes, max blob size: {} bytes, submission delay: {:?}, namespace: {}",
@@ -100,7 +100,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Handle Endpoint URL
     let mut grpc_endpoint = args.grpc_endpoint.clone();
-    
+
     // Strip existing scheme if flags enforce one
     if args.tls || args.no_tls {
         if let Some(stripped) = grpc_endpoint.strip_prefix("http://") {
@@ -149,11 +149,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let client = Arc::new(client);
     let namespace_str = args.namespace.clone();
     let disable_metrics = args.disable_metrics;
-    
+
     let _handle = tokio::spawn(async move {
         let mut ticker = time::interval(submission_delay);
         // first tick is immediate
-        
+
         let mut counter = 0;
         // We want to print stats periodically? Go tool: updateTicker every 10s.
         let mut update_interval = time::interval(Duration::from_secs(10));
@@ -177,7 +177,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             } else {
                                 blob_min
                             };
-                            
+
                             let mut data = vec![0u8; size];
                             rng.fill(&mut data[..]);
                             (size, data)
@@ -188,7 +188,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         let bytes = ns_str.as_bytes();
                         let len = bytes.len().min(10);
                         ns_bytes[..len].copy_from_slice(&bytes[..len]);
-                        
+
                         let namespace = match Namespace::new_v0(&ns_bytes) {
                             Ok(ns) => ns,
                             Err(e) => {
@@ -207,7 +207,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
                         let submit_time = SystemTime::now();
                         let submit_time_local = time::Instant::now(); // For latency calculation
-                        
+
                         // Log submit (simulated, we don't have hash yet)
                         println!("[SUBMIT] (pending) size={} bytes time={}", size, humantime::format_rfc3339(submit_time).to_string().split('T').nth(1).unwrap_or(""));
 
@@ -217,8 +217,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 let commit_time = SystemTime::now();
                                 let commit_time_local = time::Instant::now();
                                 let latency = commit_time_local.duration_since(submit_time_local);
-                                
-                                println!("[CONFIRM] tx={} height={} latency={}ms", 
+
+                                println!("[CONFIRM] tx={} height={} latency={}ms",
                                     &tx_info.hash.to_string()[..16], tx_info.height, latency.as_millis());
 
                                 if !disable_metrics {
@@ -269,14 +269,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Wait for Ctrl+C
     signal::ctrl_c().await?;
     notify.notify_one();
-    
+
     // Wait a bit for pending tasks?
     // Go tool cancels context and writes results immediately.
     // We'll just write results.
-    
+
     println!("\nStopping...");
     // handle.abort(); // Just let it finish loop iteration or stop
-    
+
     if args.disable_metrics {
         return Ok(());
     }
@@ -290,7 +290,16 @@ fn write_results(results: &[TxResult]) -> Result<(), Box<dyn Error>> {
     let file = std::fs::File::create("latency_results.csv")?;
     let mut wtr = csv::Writer::from_writer(file);
 
-    wtr.write_record(&["Submit Time", "Commit Time", "Latency (ms)", "Tx Hash", "Height", "Code", "Failed", "Error"])?;
+    wtr.write_record(&[
+        "Submit Time",
+        "Commit Time",
+        "Latency (ms)",
+        "Tx Hash",
+        "Height",
+        "Code",
+        "Failed",
+        "Error",
+    ])?;
 
     let mut total_latency = 0.0;
     let mut latencies = Vec::new();
@@ -301,7 +310,7 @@ fn write_results(results: &[TxResult]) -> Result<(), Box<dyn Error>> {
     for result in results {
         let failed_str = if result.failed { "true" } else { "false" };
         let latency_ms = result.latency.as_millis() as f64;
-        
+
         let latency_str = if !result.failed {
             total_latency += latency_ms;
             latencies.push(latency_ms);
@@ -327,8 +336,16 @@ fn write_results(results: &[TxResult]) -> Result<(), Box<dyn Error>> {
 
     println!("\nTransaction Statistics:");
     println!("Total transactions: {}", total_count);
-    let success_rate = if total_count > 0 { (success_count as f64 / total_count as f64) * 100.0 } else { 0.0 };
-    let failure_rate = if total_count > 0 { (failure_count as f64 / total_count as f64) * 100.0 } else { 0.0 };
+    let success_rate = if total_count > 0 {
+        (success_count as f64 / total_count as f64) * 100.0
+    } else {
+        0.0
+    };
+    let failure_rate = if total_count > 0 {
+        (failure_count as f64 / total_count as f64) * 100.0
+    } else {
+        0.0
+    };
     println!("Successful: {} ({:.1}%)", success_count, success_rate);
     println!("Failed: {} ({:.1}%)", failure_count, failure_rate);
 

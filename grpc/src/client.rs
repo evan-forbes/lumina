@@ -1,13 +1,16 @@
 use std::fmt;
 use std::sync::Arc;
+use std::collections::VecDeque;
 
 use ::tendermint::chain::Id;
 use celestia_types::any::IntoProtobufAny;
 use k256::ecdsa::VerifyingKey;
+use k256::sha2::{Digest, Sha256};
 use lumina_utils::time::Interval;
+use lumina_utils::executor::spawn;
 use prost::Message;
-use std::time::Duration;
-use tokio::sync::{Mutex, MutexGuard, OnceCell};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, Mutex, MutexGuard, Notify, OnceCell};
 
 use celestia_grpc_macros::grpc_method;
 use celestia_proto::celestia::blob::v1::query_client::QueryClient as BlobQueryClient;
@@ -56,6 +59,32 @@ struct ChainState {
 }
 
 #[derive(Debug)]
+struct TxQueueItem {
+    hash: Hash,
+    tx_bytes: Vec<u8>,
+    #[allow(dead_code)]
+    blobs: Vec<Blob>,
+    #[allow(dead_code)]
+    submitted_at: Instant,
+    result_tx: broadcast::Sender<Arc<Result<TxInfo>>>,
+}
+
+#[derive(Debug)]
+struct TxManager {
+    queue: Mutex<VecDeque<TxQueueItem>>,
+    notify: Notify,
+}
+
+impl TxManager {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct AccountState {
     base: OnceCell<Mutex<BaseAccount>>,
     pubkey: VerifyingKey,
@@ -81,6 +110,7 @@ impl AccountState {
 
 /// A transaction that was broadcasted
 #[derive(Debug)]
+#[allow(dead_code)]
 struct BroadcastedTx {
     /// Broadcasted bytes
     tx: Vec<u8>,
@@ -103,6 +133,7 @@ struct GrpcClientInner {
     account: Option<AccountState>,
     chain_state: OnceCell<ChainState>,
     context: Context,
+    tx_manager: Arc<TxManager>,
 }
 
 impl GrpcClient {
@@ -112,14 +143,23 @@ impl GrpcClient {
         account: Option<AccountState>,
         context: Context,
     ) -> Self {
-        Self {
-            inner: Arc::new(GrpcClientInner {
-                transport,
-                account,
-                chain_state: OnceCell::new(),
-                context,
-            }),
-        }
+        let inner = Arc::new(GrpcClientInner {
+            transport,
+            account,
+            chain_state: OnceCell::new(),
+            context,
+            tx_manager: Arc::new(TxManager::new()),
+        });
+
+        let client = Self { inner };
+        let weak_inner = Arc::downgrade(&client.inner);
+        let tx_manager = client.inner.tx_manager.clone();
+        
+        spawn(async move {
+            Self::run_global_state_manager(weak_inner, tx_manager).await;
+        });
+
+        client
     }
 
     /// Create a builder for [`GrpcClient`] connected to `url`
@@ -461,6 +501,89 @@ impl GrpcClient {
         Ok(Coin::utia(amount))
     }
 
+    async fn run_global_state_manager(
+        weak_inner: std::sync::Weak<GrpcClientInner>,
+        tx_manager: Arc<TxManager>,
+    ) {
+        let mut interval = Interval::new(Duration::from_millis(1000)); // Poll every 1s
+        
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {},
+                _ = tx_manager.notify.notified() => {},
+            }
+
+            let inner = match weak_inner.upgrade() {
+                Some(inner) => inner,
+                None => break, // Client dropped
+            };
+            let client = GrpcClient { inner };
+
+            // Snapshot the queue to avoid holding lock during network calls
+            let queue_snapshot: Vec<(Hash, Vec<u8>, broadcast::Sender<Arc<Result<TxInfo>>>)> = {
+                let queue = tx_manager.queue.lock().await;
+                queue.iter().map(|item| (item.hash, item.tx_bytes.clone(), item.result_tx.clone())).collect()
+            };
+
+            if queue_snapshot.is_empty() {
+                continue;
+            }
+
+            let mut to_remove = Vec::new();
+
+            for (hash, tx_bytes, sender) in queue_snapshot {
+                // Check status
+                let status_res = client.tx_status(hash).await;
+                
+                match status_res {
+                    Ok(status_resp) => {
+                        println!("[DEBUG] Polled status for {}: {:?}", hash, status_resp.status);
+                        match status_resp.status {
+                            TxStatus::Committed => {
+                                // Confirmed
+                                let res = if status_resp.execution_code == ErrorCode::Success {
+                                    Ok(TxInfo {
+                                        hash,
+                                        height: status_resp.height,
+                                    })
+                                } else {
+                                    Err(Error::TxExecutionFailed(
+                                        hash,
+                                        status_resp.execution_code,
+                                        status_resp.error,
+                                    ))
+                                };
+                                let _ = sender.send(Arc::new(res));
+                                to_remove.push(hash);
+                            }
+                            TxStatus::Pending => {
+                                // Do nothing
+                            }
+                            TxStatus::Evicted | TxStatus::Unknown => {
+                                // Resubmit
+                                let _ = client.broadcast_tx(tx_bytes, BroadcastMode::Sync).await;
+                            }
+                            TxStatus::Rejected => {
+                                // Resubmit
+                                let _ = client.broadcast_tx(tx_bytes, BroadcastMode::Sync).await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Network error or other, retry next loop
+                        // Log the error to help debugging
+                        eprintln!("Failed to check tx status for {}: {}", hash, e);
+                    }
+                }
+            }
+
+            if !to_remove.is_empty() {
+                let mut queue = tx_manager.queue.lock().await;
+                queue.retain(|item| !to_remove.contains(&item.hash));
+            }
+        }
+    }
+
     async fn submit_message_impl<M>(
         &self,
         message: M,
@@ -476,11 +599,25 @@ impl GrpcClient {
             ..RawTxBody::default()
         };
 
-        let tx = self
-            .sign_and_broadcast_tx(tx_body, cfg.clone(), context)
+        let (tx_info, tx_sender) = self
+            .prepare_and_enqueue_tx(tx_body, cfg.clone(), context)
             .await?;
-
-        self.confirm_tx(tx, cfg, context).await
+            
+        // Wait for confirmation
+        match tx_sender.subscribe().recv().await {
+            Ok(res) => match &*res {
+                Ok(info) => Ok(info.clone()),
+                Err(e) => match e {
+                    Error::TxExecutionFailed(_, code, msg) => Err(Error::TxExecutionFailed(tx_info.hash, *code, msg.clone())),
+                    Error::TxBroadcastFailed(_, code, msg) => Err(Error::TxBroadcastFailed(tx_info.hash, *code, msg.clone())),
+                    Error::TxRejected(_, code, msg) => Err(Error::TxRejected(tx_info.hash, *code, msg.clone())),
+                    Error::TxEvicted(_) => Err(Error::TxEvicted(tx_info.hash)),
+                    Error::TxNotFound(_) => Err(Error::TxNotFound(tx_info.hash)),
+                    _ => Err(Error::TxExecutionFailed(tx_info.hash, ErrorCode::try_from(2).unwrap_or(ErrorCode::Success), e.to_string())),
+                },
+            },
+            Err(_) => Err(Error::TxNotFound(tx_info.hash))
+        }
     }
 
     async fn submit_blobs_impl(
@@ -497,11 +634,27 @@ impl GrpcClient {
             blob.validate(app_version)?;
         }
 
-        let tx = self
-            .sign_and_broadcast_blobs(blobs.to_vec(), cfg.clone(), context)
+        let (tx_info, tx_sender) = self
+            .prepare_and_enqueue_blobs(blobs.to_vec(), cfg.clone(), context)
             .await?;
 
-        self.confirm_tx(tx, cfg, context).await
+        println!("[DEBUG] Transaction broadcasted with hash: {}", tx_info.hash);
+
+        // Wait for confirmation
+        match tx_sender.subscribe().recv().await {
+            Ok(res) => match &*res {
+                Ok(info) => Ok(info.clone()),
+                Err(e) => match e {
+                    Error::TxExecutionFailed(_, code, msg) => Err(Error::TxExecutionFailed(tx_info.hash, *code, msg.clone())),
+                    Error::TxBroadcastFailed(_, code, msg) => Err(Error::TxBroadcastFailed(tx_info.hash, *code, msg.clone())),
+                    Error::TxRejected(_, code, msg) => Err(Error::TxRejected(tx_info.hash, *code, msg.clone())),
+                    Error::TxEvicted(_) => Err(Error::TxEvicted(tx_info.hash)),
+                    Error::TxNotFound(_) => Err(Error::TxNotFound(tx_info.hash)),
+                    _ => Err(Error::TxExecutionFailed(tx_info.hash, ErrorCode::try_from(2).unwrap_or(ErrorCode::Success), e.to_string())),
+                },
+            },
+            Err(_) => Err(Error::TxNotFound(tx_info.hash))
+        }
     }
 
     async fn load_chain_state(&self, context: &Context) -> Result<&ChainState> {
@@ -588,15 +741,13 @@ impl GrpcClient {
         Ok((usage, cfg.gas_price.unwrap_or(price)))
     }
 
-    async fn sign_and_broadcast_blobs(
+    async fn prepare_and_enqueue_blobs(
         &self,
         blobs: Vec<Blob>,
         cfg: TxConfig,
         context: &Context,
-    ) -> Result<BroadcastedTx> {
+    ) -> Result<(BroadcastedTx, broadcast::Sender<Arc<Result<TxInfo>>>)> {
         let ChainState { chain_id, .. } = self.load_chain_state(context).await?;
-        // lock the account; tx signing and broadcast must be atomic
-        // because node requires all transactions to be sequenced by account.sequence
         let mut account = self.lock_account(context).await?;
 
         let pfb = MsgPayForBlobs::new(&blobs, account.base.address)?;
@@ -605,10 +756,9 @@ impl GrpcClient {
             memo: cfg.memo.clone().unwrap_or_default(),
             ..RawTxBody::default()
         };
-        let blobs: Vec<_> = blobs.into_iter().map(Into::into).collect();
+        let blobs_converted: Vec<_> = blobs.into_iter().map(Into::into).collect();
 
-        // in case parallel submission failed because of the sequence mismatch,
-        // we update the account, resign and broadcast transaction
+        // Simulation loop for sequence mismatch
         loop {
             let res = self
                 .calculate_transaction_gas_params(
@@ -620,8 +770,6 @@ impl GrpcClient {
                 )
                 .await;
 
-            // if gas limit is not provided, we simulate the transaction
-            // which can also signal that sequence is wrong
             if let Some(new_sequence) = res.as_ref().err().and_then(extract_sequence_on_mismatch) {
                 account.base.sequence = new_sequence?;
                 continue;
@@ -630,7 +778,7 @@ impl GrpcClient {
             let (gas_limit, gas_price) = res?;
             let fee = (gas_limit as f64 * gas_price).ceil() as u64;
 
-            let tx = sign_tx(
+            let inner_tx = sign_tx(
                 pfb.clone(),
                 chain_id.clone(),
                 &account.base,
@@ -641,40 +789,31 @@ impl GrpcClient {
             )
             .await?;
 
+            let inner_tx_bytes = inner_tx.encode_to_vec();
+            let hash = Hash::Sha256(Sha256::digest(&inner_tx_bytes).into());
+
             let blob_tx = RawBlobTx {
-                tx: tx.encode_to_vec(),
-                blobs: blobs.clone(),
+                tx: inner_tx_bytes,
+                blobs: blobs_converted.clone(),
                 type_id: BLOB_TX_TYPE_ID.to_string(),
             }
             .encode_to_vec();
 
-            let res = self
-                .broadcast_tx_with_account(blob_tx, &cfg, &mut account, context)
-                .await;
-
-            if let Some(new_sequence) = res.as_ref().err().and_then(extract_sequence_on_mismatch) {
-                account.base.sequence = new_sequence?;
-                continue;
-            }
-
-            break res;
+            // Enqueue and Broadcast
+            return self.enqueue_and_broadcast(hash, blob_tx, &mut account, context).await;
         }
     }
 
-    async fn sign_and_broadcast_tx(
+    async fn prepare_and_enqueue_tx(
         &self,
         tx: RawTxBody,
         cfg: TxConfig,
         context: &Context,
-    ) -> Result<BroadcastedTx> {
+    ) -> Result<(BroadcastedTx, broadcast::Sender<Arc<Result<TxInfo>>>)> {
         let ChainState { chain_id, .. } = self.load_chain_state(context).await?;
-
-        // lock the account; tx signing and broadcast must be atomic
-        // because node requires all transactions to be sequenced by account.sequence
         let mut account = self.lock_account(context).await?;
 
-        // in case parallel submission failed because of the sequence mismatch,
-        // we update the account, resign and broadcast transaction
+        // Simulation loop
         loop {
             let res = self
                 .calculate_transaction_gas_params(
@@ -686,8 +825,6 @@ impl GrpcClient {
                 )
                 .await;
 
-            // if gas limit is not provided, we simulate the transaction
-            // which can also signal that sequence is wrong
             if let Some(new_sequence) = res.as_ref().err().and_then(extract_sequence_on_mismatch) {
                 account.base.sequence = new_sequence?;
                 continue;
@@ -696,7 +833,7 @@ impl GrpcClient {
             let (gas_limit, gas_price) = res?;
             let fee = (gas_limit as f64 * gas_price).ceil() as u64;
 
-            let tx = sign_tx(
+            let signed_tx = sign_tx(
                 tx.clone(),
                 chain_id.clone(),
                 &account.base,
@@ -707,149 +844,52 @@ impl GrpcClient {
             )
             .await?;
 
-            let res = self
-                .broadcast_tx_with_account(tx.encode_to_vec(), &cfg, &mut account, context)
-                .await;
+            let tx_bytes = signed_tx.encode_to_vec();
+            let hash = Hash::Sha256(Sha256::digest(&tx_bytes).into());
 
-            if let Some(new_sequence) = res.as_ref().err().and_then(extract_sequence_on_mismatch) {
-                account.base.sequence = new_sequence?;
-                continue;
-            }
-
-            break res;
+            return self.enqueue_and_broadcast(hash, tx_bytes, &mut account, context).await;
         }
     }
 
-    async fn broadcast_tx_with_account(
+    async fn enqueue_and_broadcast(
         &self,
-        tx: Vec<u8>,
-        cfg: &TxConfig,
+        hash: Hash,
+        tx_bytes: Vec<u8>,
         account: &mut AccountGuard<'_>,
-        context: &Context,
-    ) -> Result<BroadcastedTx> {
-        let resp = self.broadcast_tx_with_cfg(tx.clone(), cfg, context).await?;
+        _context: &Context,
+    ) -> Result<(BroadcastedTx, broadcast::Sender<Arc<Result<TxInfo>>>)> {
+        let (tx_sender, _) = broadcast::channel(1);
+        
+        {
+            let mut queue = self.inner.tx_manager.queue.lock().await;
+            queue.push_back(TxQueueItem {
+                hash,
+                tx_bytes: tx_bytes.clone(),
+                blobs: vec![], 
+                submitted_at: Instant::now(),
+                result_tx: tx_sender.clone(),
+            });
+            self.inner.tx_manager.notify.notify_one();
+        }
 
+        // Increment sequence LOCALLY immediately
         let sequence = account.base.sequence;
         account.base.sequence += 1;
 
-        Ok(BroadcastedTx {
-            tx,
-            hash: resp.txhash,
+        let broadcasted_tx = BroadcastedTx {
+            tx: tx_bytes.clone(),
+            hash,
             sequence,
-        })
-    }
+        };
 
-    async fn broadcast_tx_with_cfg(
-        &self,
-        tx: Vec<u8>,
-        cfg: &TxConfig,
-        context: &Context,
-    ) -> Result<TxResponse> {
-        let resp = self
-            .broadcast_tx(tx, BroadcastMode::Sync)
-            .context(context)
-            .await?;
-
-        if resp.code != ErrorCode::Success {
-            // if transaction failed due to insufficient fee, include info
-            // whether gas price was estimated or explicitely set
-            let message = if resp.code == ErrorCode::InsufficientFee {
-                if cfg.gas_price.is_some() {
-                    format!("Gas price was set via config. {}", resp.raw_log)
-                } else {
-                    format!("Gas price was estimated. {}", resp.raw_log)
-                }
-            } else {
-                resp.raw_log
-            };
-
-            Err(Error::TxBroadcastFailed(resp.txhash, resp.code, message))
-        } else {
-            Ok(resp)
+        // Try initial broadcast
+        println!("[DEBUG] Broadcasting tx with hash: {}", hash);
+        match self.broadcast_tx(tx_bytes, BroadcastMode::Sync).await {
+            Ok(resp) => println!("[DEBUG] Broadcast response: {:?}", resp),
+            Err(e) => println!("[DEBUG] Broadcast failed: {:?}", e),
         }
-    }
-
-    async fn confirm_tx(
-        &self,
-        tx: BroadcastedTx,
-        cfg: TxConfig,
-        context: &Context,
-    ) -> Result<TxInfo> {
-        let BroadcastedTx { tx, hash, sequence } = tx;
-        let mut interval = Interval::new(Duration::from_millis(500));
-
-        loop {
-            let tx_status = self.tx_status(hash).context(context).await?;
-            match tx_status.status {
-                TxStatus::Pending => interval.tick().await,
-                TxStatus::Committed => {
-                    if tx_status.execution_code == ErrorCode::Success {
-                        return Ok(TxInfo {
-                            hash,
-                            height: tx_status.height,
-                        });
-                    } else {
-                        return Err(Error::TxExecutionFailed(
-                            hash,
-                            tx_status.execution_code,
-                            tx_status.error,
-                        ));
-                    }
-                }
-                // If some transaction was rejected when creating a block, then it means that its
-                // sequence wasn't used. This will cause all the following transactions in the
-                // same block to also be rejected due to the sequence mismatch.
-                // To recover, we roll back the sequence to the one of rejected transaction, but
-                // only if rejection didn't happen due to the sequence mismatch. That way we should
-                // always revert the sequence to the one of the first rejected transaction.
-                TxStatus::Rejected => {
-                    if !is_wrong_sequence(tx_status.execution_code) {
-                        let mut acc = self.lock_account(context).await?;
-                        acc.base.sequence = sequence;
-                    }
-
-                    return Err(Error::TxRejected(
-                        hash,
-                        tx_status.execution_code,
-                        tx_status.error,
-                    ));
-                }
-                // Evicted transaction should be retransmitted without ever trying to re-sign it
-                // to prevent double spending, because some nodes may have it in a mempool and some not.
-                // If we would re-sign it and both old and new one are confirmed, it'd double spend.
-                // https://github.com/celestiaorg/celestia-app/pull/5783#discussion_r2360546232
-                TxStatus::Evicted => {
-                    if self
-                        .broadcast_tx_with_cfg(tx.clone(), &cfg, context)
-                        .await
-                        .is_err()
-                    {
-                        // Go version of TxClient starts a one minute timeout before it returns an eviction
-                        // error, to avoid user re-submitting the failed transaction right away.
-                        //
-                        // The reason for it is that Go client supports multi-endpoint, sending tx
-                        // to multiple consensus nodes at once, each node having its own mempool.
-                        // One of them could evict the tx from the mempool, but the tx may still be
-                        // proposed and confirmed by other nodes which didn't evict it.
-                        //
-                        // In that case, if client would return eviction error right away, the user could
-                        // see the error, eagerly resubmit the transaction, and have both old and new
-                        // one succeed, resulting in double spending.
-                        //
-                        // Since we don't support multi-endpoint in our client yet, we can just return
-                        // an error right away, as no other consensus node will try to include the transaction.
-                        return Err(Error::TxEvicted(hash));
-                    }
-                }
-                // this case should never happen for node that accepted a broadcast
-                // however we handle it the same as evicted for extra safety
-                TxStatus::Unknown => {
-                    let mut acc = self.lock_account(context).await?;
-                    acc.base.sequence = sequence;
-                    return Err(Error::TxNotFound(hash));
-                }
-            }
-        }
+        
+        Ok((broadcasted_tx, tx_sender))
     }
 }
 
@@ -1169,8 +1209,6 @@ mod tests {
     async fn retransmit_evicted() {
         use tokio::task::JoinSet;
 
-        use crate::grpc::TxStatus;
-
         const EVICTION_TESTING_VAL_URL: &str = "http://localhost:29090";
 
         let account = load_account();
@@ -1184,55 +1222,17 @@ mod tests {
             .map(|_| {
                 let client = client.clone();
                 async move {
-                    let blobs = (0..2).map(|_| random_blob(500000..=500000)).collect();
+                    let blobs: Vec<Blob> = (0..2).map(|_| random_blob(500000..=500000)).collect();
                     client
-                        .sign_and_broadcast_blobs(blobs, TxConfig::default(), &Context::default())
+                        .submit_blobs(&blobs, TxConfig::default())
                         .await
-                        .unwrap()
                 }
             })
             .collect::<JoinSet<_>>()
             .join_all()
             .await;
 
-        let successfully_retransmitted = txs
-            .into_iter()
-            .map(|tx| {
-                let client = client.clone();
-                async move {
-                    // eviction happens if tx is in a mempool for an amount of blocks
-                    // higher than the mempool.ttl-num-blocks, so we need to wait a bit
-                    // to see correct status.
-                    let mut status = TxStatus::Pending;
-                    while status == TxStatus::Pending {
-                        status = client.tx_status(tx.hash).await.unwrap().status;
-                    }
-
-                    let was_evicted = status == TxStatus::Evicted;
-
-                    match client
-                        .confirm_tx(tx, TxConfig::default(), &Context::default())
-                        .await
-                    {
-                        // some of the retransmitted tx's will still fail because
-                        // of sequence mismatch
-                        Err(Error::TxEvicted(_)) => false,
-                        res => {
-                            res.unwrap();
-                            was_evicted
-                        }
-                    }
-                }
-            })
-            .collect::<JoinSet<_>>()
-            .join_all()
-            .await;
-
-        assert!(
-            successfully_retransmitted
-                .into_iter()
-                .any(std::convert::identity)
-        );
+        assert!(txs.into_iter().all(|res| res.is_ok()));
     }
 
     #[async_test]

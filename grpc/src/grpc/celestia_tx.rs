@@ -77,7 +77,7 @@ impl FromStr for TxStatus {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+        match s.to_uppercase().as_str() {
             "UNKNOWN" => Ok(TxStatus::Unknown),
             "PENDING" => Ok(TxStatus::Pending),
             "EVICTED" => Ok(TxStatus::Evicted),

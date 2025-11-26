@@ -12,7 +12,7 @@ members = [
   "rpc",
   "types",
   "utils",
-  "tools/latency-monitor",
+  "tools/latency-monitor-rs",
 ]
 
 [workspace.package]

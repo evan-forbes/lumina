@@ -26,7 +26,7 @@ crate-type = ["cdylib", "lib"]
 celestia-grpc-macros.workspace = true
 celestia-proto = { workspace = true, features = ["tonic"] }
 celestia-types.workspace = true
-lumina-utils = { workspace = true, features = ["time"] }
+lumina-utils = { workspace = true, features = ["time", "executor"] }
 
 async-trait = { workspace = true, optional = true }
 bytes.workspace = true

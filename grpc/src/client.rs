@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 use ::tendermint::chain::Id;
 use celestia_types::any::IntoProtobufAny;
+use futures::future::join_all;
 use k256::ecdsa::VerifyingKey;
 use k256::sha2::{Digest, Sha256};
 use lumina_utils::time::Interval;
@@ -531,13 +532,33 @@ impl GrpcClient {
 
             let mut to_remove = Vec::new();
 
-            for (hash, tx_bytes, sender) in queue_snapshot {
+            let tasks = queue_snapshot.into_iter().map(|(hash, tx_bytes, sender)| {
+                let client = client.clone();
+                async move {
+                    let status_res = lumina_utils::time::timeout(
+                        Duration::from_secs(5),
+                        client.tx_status(hash),
+                    )
+                    .await;
+                    (hash, tx_bytes, sender, status_res)
+                }
+            });
+
+            let results = join_all(tasks).await;
+
+            for (hash, tx_bytes, sender, status_res_outer) in results {
                 // Check status
-                let status_res = client.tx_status(hash).await;
+                let status_res = match status_res_outer {
+                    Ok(res) => res,
+                    Err(_) => {
+                        append_trace_log(&hash.to_string(), "POLL_TIMEOUT", "Timeout 5s");
+                        continue;
+                    }
+                };
                 
                 match status_res {
                     Ok(status_resp) => {
-                        println!("[DEBUG] Polled status for {}: {:?}", hash, status_resp.status);
+                        append_trace_log(&hash.to_string(), "POLL_STATUS", &status_resp.status.to_string());
                         match status_resp.status {
                             TxStatus::Committed => {
                                 // Confirmed
@@ -561,10 +582,12 @@ impl GrpcClient {
                             }
                             TxStatus::Evicted | TxStatus::Unknown => {
                                 // Resubmit
+                                append_trace_log(&hash.to_string(), "BROADCAST_RETRY", "Evicted/Unknown");
                                 let _ = client.broadcast_tx(tx_bytes, BroadcastMode::Sync).await;
                             }
                             TxStatus::Rejected => {
                                 // Resubmit
+                                append_trace_log(&hash.to_string(), "BROADCAST_RETRY", "Rejected");
                                 let _ = client.broadcast_tx(tx_bytes, BroadcastMode::Sync).await;
                             }
                         }
@@ -572,7 +595,7 @@ impl GrpcClient {
                     Err(e) => {
                         // Network error or other, retry next loop
                         // Log the error to help debugging
-                        eprintln!("Failed to check tx status for {}: {}", hash, e);
+                        append_trace_log(&hash.to_string(), "POLL_ERROR", &e.to_string());
                     }
                 }
             }
@@ -637,8 +660,6 @@ impl GrpcClient {
         let (tx_info, tx_sender) = self
             .prepare_and_enqueue_blobs(blobs.to_vec(), cfg.clone(), context)
             .await?;
-
-        println!("[DEBUG] Transaction broadcasted with hash: {}", tx_info.hash);
 
         // Wait for confirmation
         match tx_sender.subscribe().recv().await {
@@ -883,10 +904,9 @@ impl GrpcClient {
         };
 
         // Try initial broadcast
-        println!("[DEBUG] Broadcasting tx with hash: {}", hash);
         match self.broadcast_tx(tx_bytes, BroadcastMode::Sync).await {
-            Ok(resp) => println!("[DEBUG] Broadcast response: {:?}", resp),
-            Err(e) => println!("[DEBUG] Broadcast failed: {:?}", e),
+            Ok(resp) => append_trace_log(&hash.to_string(), "SUBMIT", &format!("Success: code={}", resp.code)),
+            Err(e) => append_trace_log(&hash.to_string(), "SUBMIT_FAIL", &e.to_string()),
         }
         
         Ok((broadcasted_tx, tx_sender))
@@ -1381,4 +1401,28 @@ mod tests {
             .base
             .sequence += rand::thread_rng().gen_range(2..200);
     }
+}
+
+fn append_trace_log(hash: &str, event: &str, info: &str) {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    
+    let hash = hash.to_string();
+    let event = event.to_string();
+    let info = info.to_string();
+
+    let _ = std::thread::spawn(move || {
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("tx_traces.csv") 
+        {
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+                
+            let _ = writeln!(file, "{:.6},{},{},{}", timestamp, event, hash, info);
+        }
+    }).join();
 }

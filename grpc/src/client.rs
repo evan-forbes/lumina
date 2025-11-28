@@ -99,22 +99,22 @@ pub struct GrpcClient {
 }
 
 struct GrpcClientInner {
-    transport: BoxedTransport,
+    transports: Vec<BoxedTransport>,
     account: Option<AccountState>,
     chain_state: OnceCell<ChainState>,
     context: Context,
 }
 
 impl GrpcClient {
-    /// Create a new client wrapping given transport
+    /// Create a new client wrapping given transports
     pub(crate) fn new(
-        transport: BoxedTransport,
+        transports: Vec<BoxedTransport>,
         account: Option<AccountState>,
         context: Context,
     ) -> Self {
         Self {
             inner: Arc::new(GrpcClientInner {
-                transport,
+                transports,
                 account,
                 chain_state: OnceCell::new(),
                 context,
@@ -212,8 +212,89 @@ impl GrpcClient {
     // cosmos.tx
 
     /// Broadcast prepared and serialised transaction
-    #[grpc_method(TxServiceClient::broadcast_tx)]
-    fn broadcast_tx(&self, tx_bytes: Vec<u8>, mode: BroadcastMode) -> AsyncGrpcCall<TxResponse>;
+    fn broadcast_tx(&self, tx_bytes: Vec<u8>, mode: BroadcastMode) -> AsyncGrpcCall<TxResponse> {
+        let this = self.clone();
+        let tx_bytes = tx_bytes.clone();
+        let mode = mode;
+
+        AsyncGrpcCall::new(move |context| async move {
+            // 256 mb, future proof as celesita blocks grow
+            const MAX_MSG_SIZE: usize = 256 * 1024 * 1024;
+
+            let mut futures = Vec::new();
+            for transport in &this.inner.transports {
+                let mut client = TxServiceClient::new(transport.clone())
+                    .max_decoding_message_size(MAX_MSG_SIZE)
+                    .max_encoding_message_size(MAX_MSG_SIZE);
+
+                let param = crate::grpc::IntoGrpcParam::into_parameter((tx_bytes.clone(), mode));
+
+                let request = tonic::Request::from_parts(
+                    context.metadata.clone(),
+                    tonic::Extensions::new(),
+                    param,
+                );
+
+                let fut = async move { client.broadcast_tx(request).await };
+
+                #[cfg(target_arch = "wasm32")]
+                let fut = ::send_wrapper::SendWrapper::new(fut);
+
+                futures.push(fut);
+            }
+
+            let results = futures::future::join_all(futures).await;
+
+            let mut successes = Vec::new();
+            let mut mismatches = Vec::new();
+            let mut others = Vec::new();
+            let mut transport_errors = Vec::new();
+
+            for res in results {
+                match res {
+                    Ok(resp) => {
+                        let resp = resp.into_inner();
+                        match crate::grpc::FromGrpcResponse::try_from_response(resp) {
+                            Ok(tx_resp) => {
+                                if tx_resp.code == ErrorCode::Success {
+                                    successes.push(tx_resp);
+                                } else if is_wrong_sequence(tx_resp.code) {
+                                    mismatches.push(tx_resp);
+                                } else {
+                                    others.push(tx_resp);
+                                }
+                            }
+                            Err(e) => transport_errors.push(e),
+                        }
+                    }
+                    Err(e) => transport_errors.push(Error::TonicError(Box::new(e))),
+                }
+            }
+
+            if let Some(s) = successes.into_iter().next() {
+                return Ok(s);
+            }
+
+            if !mismatches.is_empty() {
+                return Ok(mismatches.remove(0));
+            }
+
+            if !others.is_empty() {
+                return Ok(others.remove(0));
+            }
+
+            if let Some(e) = transport_errors.pop() {
+                return Err(e);
+            }
+
+            // Should effectively be unreachable if we have at least one transport
+            // Return a generic error if no transports were available
+            Err(Error::TonicError(Box::new(tonic::Status::unavailable(
+                "No transports available",
+            ))))
+        })
+        .context(&self.inner.context)
+    }
 
     /// Get Tx
     #[grpc_method(TxServiceClient::get_tx)]
@@ -263,8 +344,97 @@ impl GrpcClient {
     // celestia.core.tx
 
     /// Get status of the transaction
-    #[grpc_method(TxStatusClient::tx_status)]
-    fn tx_status(&self, hash: Hash) -> AsyncGrpcCall<TxStatusResponse>;
+    fn tx_status(&self, hash: Hash) -> AsyncGrpcCall<TxStatusResponse> {
+        let this = self.clone();
+        let hash = hash;
+
+        AsyncGrpcCall::new(move |context| async move {
+            // 256 mb, future proof as celesita blocks grow
+            const MAX_MSG_SIZE: usize = 256 * 1024 * 1024;
+
+            let mut futures = Vec::new();
+            for transport in &this.inner.transports {
+                let mut client = TxStatusClient::new(transport.clone())
+                    .max_decoding_message_size(MAX_MSG_SIZE)
+                    .max_encoding_message_size(MAX_MSG_SIZE);
+
+                let param = crate::grpc::IntoGrpcParam::into_parameter(hash);
+
+                let request = tonic::Request::from_parts(
+                    context.metadata.clone(),
+                    tonic::Extensions::new(),
+                    param,
+                );
+
+                let fut = async move { client.tx_status(request).await };
+
+                #[cfg(target_arch = "wasm32")]
+                let fut = ::send_wrapper::SendWrapper::new(fut);
+
+                futures.push(fut);
+            }
+
+            let results = futures::future::join_all(futures).await;
+
+            let mut valid_responses = Vec::new();
+            let mut transport_errors = Vec::new();
+
+            for res in results {
+                match res {
+                    Ok(resp) => {
+                        let resp = resp.into_inner();
+                        match crate::grpc::FromGrpcResponse::try_from_response(resp) {
+                            Ok(status_resp) => valid_responses.push(status_resp),
+                            Err(e) => transport_errors.push(e),
+                        }
+                    }
+                    Err(e) => transport_errors.push(Error::TonicError(Box::new(e))),
+                }
+            }
+
+            // Prioritize statuses: Committed > Rejected > Pending > Evicted > Unknown
+            if let Some(resp) = valid_responses
+                .iter()
+                .find(|r| r.status == TxStatus::Committed)
+            {
+                return Ok(resp.clone());
+            }
+
+            if let Some(resp) = valid_responses
+                .iter()
+                .find(|r| r.status == TxStatus::Rejected)
+            {
+                return Ok(resp.clone());
+            }
+
+            if let Some(resp) = valid_responses
+                .iter()
+                .find(|r| r.status == TxStatus::Pending)
+            {
+                return Ok(resp.clone());
+            }
+
+            if let Some(resp) = valid_responses
+                .iter()
+                .find(|r| r.status == TxStatus::Evicted)
+            {
+                return Ok(resp.clone());
+            }
+
+            // If all are Unknown (or list is empty, though handled below), return first
+            if let Some(resp) = valid_responses.into_iter().next() {
+                return Ok(resp);
+            }
+
+            // If no valid responses, return the last error.
+            if let Some(e) = transport_errors.pop() {
+                return Err(e);
+            }
+
+            Err(Error::TxNotFound(hash))
+        })
+        .context(&self.inner.context)
+    }
 
     // celestia.core.gas_estimation
 
@@ -776,7 +946,9 @@ impl GrpcClient {
         context: &Context,
     ) -> Result<TxInfo> {
         let BroadcastedTx { tx, hash, sequence } = tx;
-        let mut interval = Interval::new(Duration::from_millis(500));
+        let mut interval = Interval::new(Duration::from_millis(
+            cfg.confirm_interval_ms.unwrap_or(500),
+        ));
 
         loop {
             let tx_status = self.tx_status(hash).context(context).await?;

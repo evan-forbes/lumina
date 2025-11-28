@@ -16,8 +16,8 @@ use tokio::time;
 #[command(name = "latency-monitor-rs")]
 #[command(about = "Monitor and measure transaction latency in Celestia networks")]
 struct Args {
-    #[arg(short = 'e', long, default_value = "localhost:9090")]
-    grpc_endpoint: String,
+    #[arg(short = 'e', long, default_value = "localhost:9090", num_args = 1.., action = clap::ArgAction::Append)]
+    grpc_endpoint: Vec<String>,
 
     #[arg(short = 'k', long)]
     keyring_dir: Option<PathBuf>, // ignored but kept for compat
@@ -48,6 +48,9 @@ struct Args {
 
     #[arg(long, alias = "insecure", conflicts_with = "tls")]
     no_tls: bool,
+
+    #[arg(long, default_value_t = 500)]
+    poll_interval_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -98,36 +101,37 @@ async fn main() -> Result<(), Box<dyn Error>> {
         args.blob_size_min, args.blob_size, submission_delay, args.namespace);
     println!("Press Ctrl+C to stop\n");
 
-    // Handle Endpoint URL
-    let mut grpc_endpoint = args.grpc_endpoint.clone();
+    let mut client_builder = GrpcClient::builder();
 
-    // Strip existing scheme if flags enforce one
-    if args.tls || args.no_tls {
-        if let Some(stripped) = grpc_endpoint.strip_prefix("http://") {
-            grpc_endpoint = stripped.to_string();
-        } else if let Some(stripped) = grpc_endpoint.strip_prefix("https://") {
-            grpc_endpoint = stripped.to_string();
-        } else if let Some(stripped) = grpc_endpoint.strip_prefix("ws://") {
-            grpc_endpoint = stripped.to_string();
-        } else if let Some(stripped) = grpc_endpoint.strip_prefix("wss://") {
-            grpc_endpoint = stripped.to_string();
+    for mut grpc_endpoint in args.grpc_endpoint {
+        // Strip existing scheme if flags enforce one
+        if args.tls || args.no_tls {
+            if let Some(stripped) = grpc_endpoint.strip_prefix("http://") {
+                grpc_endpoint = stripped.to_string();
+            } else if let Some(stripped) = grpc_endpoint.strip_prefix("https://") {
+                grpc_endpoint = stripped.to_string();
+            } else if let Some(stripped) = grpc_endpoint.strip_prefix("ws://") {
+                grpc_endpoint = stripped.to_string();
+            } else if let Some(stripped) = grpc_endpoint.strip_prefix("wss://") {
+                grpc_endpoint = stripped.to_string();
+            }
         }
+
+        let grpc_url = if args.tls {
+            format!("https://{}", grpc_endpoint)
+        } else if args.no_tls {
+            format!("http://{}", grpc_endpoint)
+        } else if grpc_endpoint.contains("://") {
+            grpc_endpoint
+        } else {
+            format!("http://{}", grpc_endpoint)
+        };
+
+        println!("Adding gRPC endpoint: {}", grpc_url);
+        client_builder = client_builder.url(grpc_url);
     }
 
-    let grpc_url = if args.tls {
-        format!("https://{}", grpc_endpoint)
-    } else if args.no_tls {
-        format!("http://{}", grpc_endpoint)
-    } else if grpc_endpoint.contains("://") {
-        grpc_endpoint
-    } else {
-        format!("http://{}", grpc_endpoint)
-    };
-
-    println!("Connecting to gRPC endpoint: {}", grpc_url);
-
-    let client = GrpcClient::builder()
-        .url(&grpc_url)
+    let client = client_builder
         .private_key_hex(private_key)
         .build()
         .map_err(|e| format!("Failed to create client: {}", e))?;
@@ -212,7 +216,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         println!("[SUBMIT] (pending) size={} bytes time={}", size, humantime::format_rfc3339(submit_time).to_string().split('T').nth(1).unwrap_or(""));
 
                         // Submit
-                        match client.submit_blobs(&[blob], TxConfig::default()).await {
+                        let tx_config = TxConfig::default()
+                            .with_confirm_interval(args.poll_interval_ms);
+                        
+                        match client.submit_blobs(&[blob], tx_config).await {
                             Ok(tx_info) => {
                                 let commit_time = SystemTime::now();
                                 let commit_time_local = time::Instant::now();

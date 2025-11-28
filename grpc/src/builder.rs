@@ -22,8 +22,8 @@ use imp::build_transport;
 enum TransportSetup {
     #[default]
     Unset,
-    EndpointUrl(String),
-    BoxedTransport(BoxedTransport),
+    EndpointUrls(Vec<String>),
+    BoxedTransports(Vec<BoxedTransport>),
 }
 
 /// Builder for [`GrpcClient`]
@@ -54,7 +54,10 @@ impl GrpcClientBuilder {
     ///
     /// [`Channel`]: tonic::transport::Channel
     pub fn url(mut self, url: impl Into<String>) -> Self {
-        self.transport = TransportSetup::EndpointUrl(url.into());
+        match &mut self.transport {
+            TransportSetup::EndpointUrls(urls) => urls.push(url.into()),
+            _ => self.transport = TransportSetup::EndpointUrls(vec![url.into()]),
+        }
         self
     }
 
@@ -71,7 +74,11 @@ impl GrpcClientBuilder {
         <T as Service<http::Request<TonicBody>>>::Error: StdError + Send + Sync + 'static,
         <T as Service<http::Request<TonicBody>>>::Future: CondSend + 'static,
     {
-        self.transport = TransportSetup::BoxedTransport(boxed(transport));
+        let transport = boxed(transport);
+        match &mut self.transport {
+            TransportSetup::BoxedTransports(transports) => transports.push(transport),
+            _ => self.transport = TransportSetup::BoxedTransports(vec![transport]),
+        }
         self
     }
 
@@ -132,9 +139,15 @@ impl GrpcClientBuilder {
 
     /// Build [`GrpcClient`]
     pub fn build(self) -> Result<GrpcClient, GrpcClientBuilderError> {
-        let transport = match self.transport {
-            TransportSetup::EndpointUrl(url) => build_transport(url)?,
-            TransportSetup::BoxedTransport(transport) => transport,
+        let transports = match self.transport {
+            TransportSetup::EndpointUrls(urls) => {
+                let mut transports = Vec::new();
+                for url in urls {
+                    transports.push(build_transport(url)?);
+                }
+                transports
+            }
+            TransportSetup::BoxedTransports(transports) => transports,
             TransportSetup::Unset => return Err(GrpcClientBuilderError::TransportNotSet),
         };
 
@@ -151,7 +164,7 @@ impl GrpcClientBuilder {
             context.append_metadata_map(&metadata);
         }
 
-        Ok(GrpcClient::new(transport, signer_config, context))
+        Ok(GrpcClient::new(transports, signer_config, context))
     }
 }
 

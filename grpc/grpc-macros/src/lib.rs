@@ -53,7 +53,7 @@ impl GrpcMethod {
 
         let method = quote! {
             pub #signature {
-                let transport = self.inner.transport.clone();
+                let transport = self.inner.transports.first().expect("at least one transport").clone();
                 let param = crate::grpc::IntoGrpcParam::into_parameter(( #( #params ),* ));
 
                 crate::grpc::AsyncGrpcCall::new(move |context: crate::grpc::Context| async move {

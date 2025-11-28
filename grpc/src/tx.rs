@@ -31,6 +31,8 @@ pub struct TxConfig {
     pub memo: Option<String>,
     /// Priority of the transaction, used with gas estimation service
     pub priority: TxPriority,
+    /// Interval in milliseconds to poll for transaction status confirmation.
+    pub confirm_interval_ms: Option<u64>,
 }
 
 impl TxConfig {
@@ -55,6 +57,12 @@ impl TxConfig {
     /// Specify transaction priority to be used when using gas estimation service
     pub fn with_priority(mut self, priority: TxPriority) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Specify the interval in milliseconds to poll for transaction confirmation.
+    pub fn with_confirm_interval(mut self, interval_ms: u64) -> Self {
+        self.confirm_interval_ms = Some(interval_ms);
         self
     }
 }
@@ -106,6 +114,10 @@ mod wbg {
        * Priority of the transaction, used with gas estimation service
        */
       priority?: TxPriority;
+      /**
+       * Interval in milliseconds to poll for transaction status confirmation.
+       */
+      confirmIntervalMs?: bigint;
     }
     ";
 
@@ -130,6 +142,9 @@ mod wbg {
 
         #[wasm_bindgen(method, getter, js_name = priority)]
         pub fn priority(this: &JsTxConfig) -> Option<TxPriority>;
+
+        #[wasm_bindgen(method, getter, js_name = confirmIntervalMs)]
+        pub fn confirm_interval_ms(this: &JsTxConfig) -> Option<u64>;
     }
 
     impl From<TxInfo> for JsTxInfo {
@@ -150,6 +165,7 @@ mod wbg {
                 gas_price: value.gas_price(),
                 memo: value.memo(),
                 priority: value.priority().unwrap_or_default(),
+                confirm_interval_ms: value.confirm_interval_ms(),
             }
         }
     }

@@ -2802,7 +2802,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "latency-monitor"
+name = "latency-monitor-rs"
 version = "0.1.0"
 dependencies = [
  "anyhow",

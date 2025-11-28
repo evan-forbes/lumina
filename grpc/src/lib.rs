@@ -12,6 +12,7 @@ pub mod signer;
 #[cfg(test)]
 mod test_utils;
 mod tx;
+mod multi_endpoint_tx_client;
 #[cfg(all(not(target_arch = "wasm32"), feature = "uniffi"))]
 pub mod uniffi_client;
 mod utils;
@@ -21,6 +22,9 @@ pub use crate::client::GrpcClient;
 pub use crate::error::{Error, GrpcClientBuilderError, Result};
 pub use crate::signer::DocSigner;
 pub use crate::tx::{SignDoc, TxConfig, TxInfo};
+pub use crate::multi_endpoint_tx_client::{
+    EndpointConfig as MultiEndpointConfigEntry, MultiEndpointConfig, MultiEndpointTxClient,
+};
 pub use celestia_types::any::IntoProtobufAny;
 
 #[cfg(feature = "uniffi")]
